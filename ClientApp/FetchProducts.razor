@@ -1,0 +1,231 @@
+@page "/fetchproducts"
+@using System.Net.Http.Json
+@using System.Text.Json
+@inject HttpClient Http
+
+<h3>Product List</h3>
+
+@if (isLoading)
+{
+    <p><em>Loading...</em></p>
+}
+else if (!string.IsNullOrEmpty(errorMessage))
+{
+    <p class="text-danger">@errorMessage</p>
+    @if (!string.IsNullOrEmpty(errorDetails) || !string.IsNullOrEmpty(rawResponse))
+    {
+        <button class="btn btn-link p-0" @onclick="() => showRawResponse = !showRawResponse">
+            @(showRawResponse ? "Hide details" : "Show details")
+        </button>
+        @if (showRawResponse)
+        {
+            <div class="mt-2">
+                @if (!string.IsNullOrEmpty(errorDetails))
+                {
+                    <div class="mb-2"><strong>Error details:</strong> @errorDetails</div>
+                }
+                @if (!string.IsNullOrEmpty(rawResponse))
+                {
+                    <pre style="white-space:pre-wrap; max-height:240px; overflow:auto;" class="border p-2">@rawResponse</pre>
+                }
+            </div>
+        }
+    }
+}
+else if (products == null || products.Length == 0)
+{
+    <p>No products found.</p>
+}
+else
+{
+    <ul>
+        @foreach (var product in products ?? Array.Empty<Product>())
+        {
+            <li>@product.Name @((product.Category != null) ? $"({product.Category.Name})" : "") - $@product.Price</li>
+        }
+    </ul>
+} 
+
+@code {
+    private Product[]? products;
+    private bool isLoading = true;
+    private string? errorMessage;
+    private string? errorDetails;
+    private string? rawResponse;
+    private bool showRawResponse;
+
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
+    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    /* Quick fetch with basic error handling, falling back to robust fetch on failure 
+     * Affected by the use of Copilot. Below is a list of changes, contributions, and suggestions made by Copilot:
+     * Implanted the HttpClient call into the JSON
+     * Added the call to api/productslist in the method
+    */
+    protected override async Task OnInitializedAsync()
+    {
+        isLoading = true;
+        errorMessage = null;
+        errorDetails = null;
+        rawResponse = null;
+        showRawResponse = false;
+        try
+        {
+            // Quick attempt using a simple try/catch as requested; fall back to the robust fetch on error
+            try
+            {
+                var response = await Http.GetAsync("api/productlist");
+                response.EnsureSuccessStatusCode();
+                var json = await response.Content.ReadAsStringAsync();
+                products = JsonSerializer.Deserialize<Product[]>(json, JsonOptions);
+
+                // If we successfully deserialized products, we're done
+                if (products != null)
+                {
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error: {ex.Message}");
+                // Fall back to the more robust fetch which handles timeouts, detailed errors and fallback parsing
+                await FetchProductsAsync(RequestTimeout);
+                return;
+            }
+
+            // If quick attempt returned null, use the robust fetch implementation
+            await FetchProductsAsync(RequestTimeout);
+        }
+        finally
+        {
+            isLoading = false;
+        }
+    }
+
+    /* Robust fetch implementation with timeout, detailed error handling, and fallback parsing logic
+     * Affected by the use of Copilot. Below is a list of changes, contributions, and suggestions made by Copilot:
+     * Implemented timeout handling using CancellationTokenSource
+     * Included fallback logic to parse JSON payloads with unexpected structures
+    */
+    private async Task FetchProductsAsync(TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "api/productlist");
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                errorMessage = $"Server returned {(int)response.StatusCode} ({response.ReasonPhrase}).";
+                products = Array.Empty<Product>();
+                return;
+            }
+
+            var content = await response.Content.ReadAsStringAsync(cts.Token);
+            if (string.IsNullOrWhiteSpace(content))
+            {
+                errorMessage = "Server returned an empty response.";
+                products = Array.Empty<Product>();
+                return;
+            }
+
+            try
+            {
+                // Prefer deserializing from a string so we can keep the raw response for debugging
+                products = JsonSerializer.Deserialize<Product[]>(content, JsonOptions) ?? Array.Empty<Product>();
+                return;
+            }
+            catch (JsonException jex)
+            {
+                Console.Error.WriteLine($"JSON error fetching products: {jex}");
+                // Attempt fallback: try to find an array property in the JSON payload (common breaking change)
+                try
+                {
+                    using var doc = JsonDocument.Parse(content);
+                    JsonElement root = doc.RootElement;
+                    JsonElement? arrayElement = null;
+                    if (root.ValueKind == JsonValueKind.Array)
+                    {
+                        arrayElement = root;
+                    }
+                    else if (root.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in root.EnumerateObject())
+                        {
+                            if (prop.Value.ValueKind == JsonValueKind.Array)
+                            {
+                                arrayElement = prop.Value;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (arrayElement.HasValue)
+                    {
+                        var arrJson = arrayElement.Value.GetRawText();
+                        var fallback = JsonSerializer.Deserialize<Product[]>(arrJson, JsonOptions);
+                        if (fallback != null)
+                        {
+                            products = fallback;
+                            return;
+                        }
+                    }
+                }
+                catch (Exception inner)
+                {
+                    Console.Error.WriteLine($"Fallback parsing failed: {inner}");
+                }
+
+                // If we reach here, deserialization failed - expose helpful debug info and keep the UI stable
+                errorDetails = jex.Message;
+                rawResponse = content.Length > 5000 ? content[..5000] + "\n... (truncated)" : content;
+
+                // Detect common failure: HTML returned (starts with '<') which usually means the client is hitting the SPA host instead of the API
+                if (!string.IsNullOrWhiteSpace(rawResponse) && rawResponse.TrimStart().StartsWith("<"))
+                {
+                    errorMessage = "Server returned HTML instead of JSON — the request may be hitting the client app host. Verify the API base address (e.g., http://localhost:5125/).";
+                }
+                else
+                {
+                    errorMessage = "Received an unexpected response format from the server.";
+                }
+
+                products = Array.Empty<Product>();
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            Console.Error.WriteLine("Request timed out while fetching products.");
+            errorMessage = "Request timed out. Please try again later.";
+            products = Array.Empty<Product>();
+        }
+        catch (HttpRequestException httpEx)
+        {
+            Console.Error.WriteLine($"Network error fetching products: {httpEx}");
+            errorMessage = "Network error while contacting the server.";
+            products = Array.Empty<Product>();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Unexpected error fetching products: {ex}");
+            errorMessage = "An unexpected error occurred. Please try again.";
+            products = Array.Empty<Product>();
+        }
+    }
+
+    public class Product
+    {
+        public int Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public decimal Price { get; set; }
+        public int Stock { get; set; }
+        public Category? Category { get; set; }
+    }
+
+    public class Category
+    {
+        public int Id { get; set; }
+        public string Name { get; set; } = string.Empty;
+    }
+}
